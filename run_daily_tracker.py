@@ -36,6 +36,7 @@ CACHE_CSV = os.path.join(DATA_DIR, "xauusd_m1_cache.csv.gz")
 SLIP = 0.10          # 10 pts ($0.10) adverse slippage
 SWAP_LONG = -0.57    # -57 pts per 0.01 lot
 SWAP_SHORT = 0.30    # +30 pts per 0.01 lot
+DEFAULT_TRACK_START = "2026-12-01"
 
 
 def get_spread(hh: int) -> float:
@@ -356,7 +357,7 @@ def calc_adx(tf: dict, period: int) -> np.ndarray:
 
 
 # ==================== Strategy Runners ====================
-def run_fivepower(m1: dict, name: str, tf_min: int, vreq: int, kd, macd, ma, dmi, sar):
+def run_fivepower(m1: dict, name: str, tf_min: int, vreq: int, kd, macd, ma, dmi, sar, start_date_int: int):
     tf = resample_tf(m1, tf_min)
     vk = calc_kd_votes(tf, *kd)
     vm = calc_macd_votes(tf["c"], *macd)
@@ -378,6 +379,8 @@ def run_fivepower(m1: dict, name: str, tf_min: int, vreq: int, kd, macd, ma, dmi
     m_ts, m_em = m1["ts_str"], m1["em"]
 
     for i in range(800, tf["n"] - 1):
+        if int(tf["date"][i]) < start_date_int:
+            continue
         s_m, e_m = tf["starts"][i], tf["ends"][i]
         bar_dd = 0.0
         for m in range(s_m, e_m):
@@ -465,7 +468,7 @@ def run_fivepower(m1: dict, name: str, tf_min: int, vreq: int, kd, macd, ma, dmi
     return summarize_strategy(name, trades, daily_eq, daily_dd, mtm_mdd, open_list, unreal)
 
 
-def run_pickgold_m15(m1: dict, name: str = "PickGold_M15"):
+def run_pickgold_m15(m1: dict, name: str = "PickGold_M15", start_date_int: int = 20261201):
     tf = resample_tf(m1, 15)
     eS = calc_ma(tf["c"], 10, "EMA")
     eM = calc_ma(tf["c"], 25, "EMA")
@@ -529,110 +532,113 @@ def run_pickgold_m15(m1: dict, name: str = "PickGold_M15"):
         atr_prev = 5.0 if math.isnan(aS[i - 1]) else float(aS[i - 1])
         trail_d = max(atr_prev * 5.0, tmin_d)
         bar_dd = 0.0
+        trading_active = (b_date >= start_date_int)
 
         s_m, e_m = tf["starts"][i], tf["ends"][i]
-        for m in range(s_m, e_m):
-            dt = int(m_date[m]); hh = int(m_hh[m]); em = int(m_em[m])
-            sp = get_spread(hh); hsp = sp * 0.5
-            bo = m_o[m] - hsp; ao = m_o[m] + hsp
-            bl = m_l[m] - hsp; bh = m_h[m] - hsp
-            al_p = m_l[m] + hsp; ah_p = m_h[m] + hsp
-            bc = m_c[m] - hsp; ac = m_c[m] + hsp
+        if trading_active:
+            for m in range(s_m, e_m):
+                dt = int(m_date[m]); hh = int(m_hh[m]); em = int(m_em[m])
+                sp = get_spread(hh); hsp = sp * 0.5
+                bo = m_o[m] - hsp; ao = m_o[m] + hsp
+                bl = m_l[m] - hsp; bh = m_h[m] - hsp
+                al_p = m_l[m] + hsp; ah_p = m_h[m] + hsp
+                bc = m_c[m] - hsp; ac = m_c[m] + hsp
 
-            if hh >= 6 and dt != last_swap:
-                last_swap = dt
-                mult = 3 if int(m_dow[m]) == 3 else 1
-                for po in positions:
-                    po[7] += (SWAP_LONG if po[0] else SWAP_SHORT) * mult
+                if hh >= 6 and dt != last_swap:
+                    last_swap = dt
+                    mult = 3 if int(m_dow[m]) == 3 else 1
+                    for po in positions:
+                        po[7] += (SWAP_LONG if po[0] else SWAP_SHORT) * mult
 
-            if daily_pnl <= -200.0:
+                if daily_pnl <= -200.0:
+                    if positions:
+                        for po in positions:
+                            close_p(po, (bo - SLIP) if po[0] else (ao + SLIP), m_ts[m], em, "每日最大虧損強平")
+                        positions.clear(); last_fc = em
+                    continue
+
                 if positions:
+                    keep = []
                     for po in positions:
-                        close_p(po, (bo - SLIP) if po[0] else (ao + SLIP), m_ts[m], em, "每日最大虧損強平")
-                    positions.clear(); last_fc = em
-                continue
+                        sb = (po[1] == m)
+                        closed = False
+                        if po[0]:
+                            if not sb and bh > po[6]: po[6] = bh
+                            tsl = po[6] - trail_d
+                            ton = po[6] >= po[4] + tact_d
+                            if po[8] and bl <= po[9]:
+                                close_p(po, min(bo, po[9]) - SLIP, m_ts[m], em, "逆向緩衝停損(RevSL)"); last_sl = em; closed = True
+                            elif (not sb) and ton and bl <= tsl:
+                                close_p(po, min(bo, tsl) - SLIP, m_ts[m], em, "ATR尾隨停損(TSL)"); last_sl = em; closed = True
+                            elif (not sb) and bh >= po[5]:
+                                close_p(po, po[5], m_ts[m], em, "單筆停利(TP)"); closed = True
+                        else:
+                            if not sb and al_p < po[6]: po[6] = al_p
+                            tsl = po[6] + trail_d
+                            ton = po[6] <= po[4] - tact_d
+                            if po[8] and ah_p >= po[9]:
+                                close_p(po, max(ao, po[9]) + SLIP, m_ts[m], em, "逆向緩衝停損(RevSL)"); last_sl = em; closed = True
+                            elif (not sb) and ton and ah_p >= tsl:
+                                close_p(po, max(ao, tsl) + SLIP, m_ts[m], em, "ATR尾隨停損(TSL)"); last_sl = em; closed = True
+                            elif (not sb) and al_p <= po[5]:
+                                close_p(po, po[5], m_ts[m], em, "單筆停利(TP)"); closed = True
+                        if not closed:
+                            keep.append(po)
+                    positions = keep
 
-            if positions:
-                keep = []
-                for po in positions:
-                    sb = (po[1] == m)
-                    closed = False
-                    if po[0]:
-                        if not sb and bh > po[6]: po[6] = bh
-                        tsl = po[6] - trail_d
-                        ton = po[6] >= po[4] + tact_d
-                        if po[8] and bl <= po[9]:
-                            close_p(po, min(bo, po[9]) - SLIP, m_ts[m], em, "逆向緩衝停損(RevSL)"); last_sl = em; closed = True
-                        elif (not sb) and ton and bl <= tsl:
-                            close_p(po, min(bo, tsl) - SLIP, m_ts[m], em, "ATR尾隨停損(TSL)"); last_sl = em; closed = True
-                        elif (not sb) and bh >= po[5]:
-                            close_p(po, po[5], m_ts[m], em, "單筆停利(TP)"); closed = True
-                    else:
-                        if not sb and al_p < po[6]: po[6] = al_p
-                        tsl = po[6] + trail_d
-                        ton = po[6] <= po[4] - tact_d
-                        if po[8] and ah_p >= po[9]:
-                            close_p(po, max(ao, po[9]) + SLIP, m_ts[m], em, "逆向緩衝停損(RevSL)"); last_sl = em; closed = True
-                        elif (not sb) and ton and ah_p >= tsl:
-                            close_p(po, max(ao, tsl) + SLIP, m_ts[m], em, "ATR尾隨停損(TSL)"); last_sl = em; closed = True
-                        elif (not sb) and al_p <= po[5]:
-                            close_p(po, po[5], m_ts[m], em, "單筆停利(TP)"); closed = True
-                    if not closed:
-                        keep.append(po)
-                positions = keep
-
-            if positions:
-                fw = 0.0; fc = 0.0
-                for po in positions:
-                    fw += ((bl - po[4]) if po[0] else (po[4] - ah_p)) + po[7]
-                    fc += ((bc - po[4]) if po[0] else (po[4] - ac)) + po[7]
-                if bal > eq_peak: eq_peak = bal
-                dd_now = eq_peak - (bal + fw)
-                if dd_now > mtm_mdd: mtm_mdd = dd_now
-                if -dd_now < bar_dd: bar_dd = -dd_now
-                if fc < -500.0:
+                if positions:
+                    fw = 0.0; fc = 0.0
                     for po in positions:
-                        close_p(po, (bc - SLIP) if po[0] else (ac + SLIP), m_ts[m], em, "末日浮虧保護(SOS)")
-                    positions.clear(); last_fc = em; continue
+                        fw += ((bl - po[4]) if po[0] else (po[4] - ah_p)) + po[7]
+                        fc += ((bc - po[4]) if po[0] else (po[4] - ac)) + po[7]
+                    if bal > eq_peak: eq_peak = bal
+                    dd_now = eq_peak - (bal + fw)
+                    if dd_now > mtm_mdd: mtm_mdd = dd_now
+                    if -dd_now < bar_dd: bar_dd = -dd_now
+                    if fc < -500.0:
+                        for po in positions:
+                            close_p(po, (bc - SLIP) if po[0] else (ac + SLIP), m_ts[m], em, "末日浮虧保護(SOS)")
+                        positions.clear(); last_fc = em; continue
 
-            if em - last_fc < 30 or sp > 0.60 + 1e-9 or cur_t == 0 or daily_rev >= 2:
-                continue
-            if not positions and (em - last_sl < 30 or em - last_en < 3):
-                continue
+                if em - last_fc < 30 or sp > 0.60 + 1e-9 or cur_t == 0 or daily_rev >= 2:
+                    continue
+                if not positions and (em - last_sl < 30 or em - last_en < 3):
+                    continue
 
-            if not positions:
-                ep = (ao + SLIP) if cur_t == 1 else (bo - SLIP)
-                positions.append([cur_t == 1, m, m_ts[m], em, ep, ep + tp_d if cur_t == 1 else ep - tp_d, ep, 0.0, False, 0.0])
-                anchor_hi = ep; anchor_lo = ep; last_en = em
-            elif len(positions) < 10:
-                same = [po[4] for po in positions if (cur_t == 1 and po[0]) or (cur_t == -1 and not po[0])]
-                if same:
-                    lo = min(same); hi = max(same)
-                    if cur_t == 1:
-                        if anchor_hi < hi: anchor_hi = hi
-                        lim = (ao - grid_d) if ((lo - ao) > 3 * grid_d) else (lo - grid_d)
-                        stp = anchor_hi + grid_d
-                        if al_p <= lim <= ao:
-                            positions.append([True, m, m_ts[m], em, lim, lim + tp_d, lim, 0.0, False, 0.0])
-                        elif ao <= stp <= ah_p and len(positions) < 10:
-                            ep = stp + SLIP
-                            positions.append([True, m, m_ts[m], em, ep, ep + tp_d, ep, 0.0, False, 0.0])
-                            anchor_hi = ep
-                    else:
-                        if anchor_lo > lo: anchor_lo = lo
-                        lim = (bo + grid_d) if ((bo - hi) > 3 * grid_d) else (hi + grid_d)
-                        stp = anchor_lo - grid_d
-                        if bo <= lim <= bh:
-                            positions.append([False, m, m_ts[m], em, lim, lim - tp_d, lim, 0.0, False, 0.0])
-                        elif bl <= stp <= bo and len(positions) < 10:
-                            ep = stp - SLIP
-                            positions.append([False, m, m_ts[m], em, ep, ep - tp_d, ep, 0.0, False, 0.0])
-                            anchor_lo = ep
+                if not positions:
+                    ep = (ao + SLIP) if cur_t == 1 else (bo - SLIP)
+                    positions.append([cur_t == 1, m, m_ts[m], em, ep, ep + tp_d if cur_t == 1 else ep - tp_d, ep, 0.0, False, 0.0])
+                    anchor_hi = ep; anchor_lo = ep; last_en = em
+                elif len(positions) < 10:
+                    same = [po[4] for po in positions if (cur_t == 1 and po[0]) or (cur_t == -1 and not po[0])]
+                    if same:
+                        lo = min(same); hi = max(same)
+                        if cur_t == 1:
+                            if anchor_hi < hi: anchor_hi = hi
+                            lim = (ao - grid_d) if ((lo - ao) > 3 * grid_d) else (lo - grid_d)
+                            stp = anchor_hi + grid_d
+                            if al_p <= lim <= ao:
+                                positions.append([True, m, m_ts[m], em, lim, lim + tp_d, lim, 0.0, False, 0.0])
+                            elif ao <= stp <= ah_p and len(positions) < 10:
+                                ep = stp + SLIP
+                                positions.append([True, m, m_ts[m], em, ep, ep + tp_d, ep, 0.0, False, 0.0])
+                                anchor_hi = ep
+                        else:
+                            if anchor_lo > lo: anchor_lo = lo
+                            lim = (bo + grid_d) if ((bo - hi) > 3 * grid_d) else (hi + grid_d)
+                            stp = anchor_lo - grid_d
+                            if bo <= lim <= bh:
+                                positions.append([False, m, m_ts[m], em, lim, lim - tp_d, lim, 0.0, False, 0.0])
+                            elif bl <= stp <= bo and len(positions) < 10:
+                                ep = stp - SLIP
+                                positions.append([False, m, m_ts[m], em, ep, ep - tp_d, ep, 0.0, False, 0.0])
+                                anchor_lo = ep
 
-        d_key = str(b_date)
-        d_fmt = f"{d_key[:4]}-{d_key[4:6]}-{d_key[6:]}"
-        daily_eq[d_fmt] = round(bal, 2)
-        daily_dd[d_fmt] = round(min(daily_dd.get(d_fmt, 0.0), bar_dd), 2)
+        if trading_active:
+            d_key = str(b_date)
+            d_fmt = f"{d_key[:4]}-{d_key[4:6]}-{d_key[6:]}"
+            daily_eq[d_fmt] = round(bal, 2)
+            daily_dd[d_fmt] = round(min(daily_dd.get(d_fmt, 0.0), bar_dd), 2)
 
         # Bar close: Breaker & Trend
         t_act += 1
@@ -847,7 +853,7 @@ def build_dashboard_html(payload: dict) -> str:
   <header>
     <div>
       <h1>XAUUSD 三策略每日嚴格追蹤儀表板</h1>
-      <div class="meta">嚴格實盤基準：常態點差 60 點 / 換日 150 點 / 滑點 10 點 / 隔夜息買 -57 賣 +30（週三 3 倍）｜每筆 0.01 手</div>
+      <div class="meta">追蹤起算日：<strong>2026-12-01 起</strong>（指標維持 800 根歷史預熱）｜嚴格基準：點差 60/150 點 / 滑點 10 點 / 隔夜息買 -57 賣 +30（週三 3 倍）｜每筆 0.01 手</div>
     </div>
     <div class="meta">
       最新 K 線：<strong id="latestBar"></strong> ｜ 黃金現價：<strong id="latestPrice"></strong>
@@ -973,7 +979,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fetch", action="store_true", help="Fetch incrementally from Dukascopy")
     parser.add_argument("--local-csv", type=str, default="", help="Path to local XAUUSD master CSV or M1 folder")
+    parser.add_argument("--start-date", type=str, default=DEFAULT_TRACK_START, help="Start tracking date YYYY-MM-DD")
     args = parser.parse_args()
+    start_date_int = int(args.start_date.replace("-", ""))
 
     if args.fetch:
         df = fetch_dukascopy_incremental()
@@ -989,9 +997,9 @@ def main():
     m1 = prep_arrays(df)
     print(f"[Data] Loaded {len(m1['c'])} M1 bars ({m1['ts_str'][0]} -> {m1['ts_str'][-1]})")
 
-    r_h4 = run_fivepower(m1, "FivePower_H4", 240, 5, (9, 3, 3), (19, 39, 9), (20, 60, "EMA"), (14, "SMA"), (0.03, 0.20))
-    r_h1 = run_fivepower(m1, "FivePower_H1", 60, 3, (14, 3, 3), (19, 39, 9), (5, 20, "SMA"), (14, "SMA"), (0.02, 0.20))
-    r_pg = run_pickgold_m15(m1, "PickGold_M15")
+    r_h4 = run_fivepower(m1, "FivePower_H4", 240, 5, (9, 3, 3), (19, 39, 9), (20, 60, "EMA"), (14, "SMA"), (0.03, 0.20), start_date_int)
+    r_h1 = run_fivepower(m1, "FivePower_H1", 60, 3, (14, 3, 3), (19, 39, 9), (5, 20, "SMA"), (14, "SMA"), (0.02, 0.20), start_date_int)
+    r_pg = run_pickgold_m15(m1, "PickGold_M15", start_date_int)
 
     for r in [r_h4, r_h1, r_pg]:
         print(f"  {r['name']:14s} | Tr={r['trades_count']:4d} Win={r['win_rate']:5.1f}% PF={r['pf']:4.2f} Net=${r['net_pnl']:8.2f} Swap=${r['swap']:7.2f} MTM_DD=-${r['mtm_mdd']:7.2f} | Latest({r['latest_date']}): ${r['today_pnl']:+.2f} Open={r['open_count']}")
