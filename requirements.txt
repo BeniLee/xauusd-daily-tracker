@@ -1,0 +1,4 @@
+numpy>=1.26.0
+pandas>=2.2.0
+pytz>=2024.1
+dukascopy-python>=4.0.0
