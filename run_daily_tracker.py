@@ -865,13 +865,16 @@ def build_dashboard_html(payload: dict) -> str:
   </header>
 
   <div class="controls">
-    <label for="startDate">回測開始日期：</label>
+    <label for="startDate">回測期間：</label>
     <input type="date" id="startDate" min="2025-06-30" />
-    <button class="preset-btn" data-date="2025-06-30">全部 (2025-06-30)</button>
-    <button class="preset-btn" data-date="2026-01-01">2026 全年</button>
-    <button class="preset-btn" data-date="2026-07-01">2026 下半年 (盲測段)</button>
-    <button class="preset-btn" data-date="2026-12-01">2026-12-01 起</button>
-    <button class="preset-btn" data-days="7">近 7 天</button>
+    <span style="color:var(--muted);font-size:13px;">至</span>
+    <input type="date" id="endDate" min="2025-06-30" />
+    <button class="preset-btn" data-preset="today">今天</button>
+    <button class="preset-btn" data-preset="week">本週</button>
+    <button class="preset-btn" data-preset="month">本月</button>
+    <button class="preset-btn" data-preset="h2">2026 下半年</button>
+    <button class="preset-btn" data-preset="y2026">2026 全年</button>
+    <button class="preset-btn" data-preset="all">全部 (2025-06-30~)</button>
     <span class="note-inline">註：五力全開需 801 根預熱（H1 自 2025-08 起、H4 自 2026-01 起有交易）</span>
   </div>
 
@@ -911,17 +914,23 @@ document.getElementById("latestPrice").textContent = "$" + D.latest_price.toFixe
 document.getElementById("updatedAt").textContent = "更新於 " + D.updated_at.slice(0, 16);
 
 const startInput = document.getElementById("startDate");
+const endInput = document.getElementById("endDate");
 const latestDateStr = D.dates[D.dates.length - 1] || D.latest_bar.slice(0, 10);
 startInput.max = latestDateStr;
+endInput.max = latestDateStr;
 startInput.value = D.default_start;
+endInput.value = latestDateStr;
 
 let eqChart = null, ddChart = null, activeTab = 0, currentComputed = [];
 
-function computeFromStart(startStr) {{
-  const dates = D.dates.filter(d => d >= startStr);
+function computeRange(startStr, endStr) {{
+  const dates = D.dates.filter(d => d >= startStr && d <= endStr);
   const computed = D.strategies.map(s => {{
-    // Filter trades whose entry_time >= startStr
-    const fTrades = s.trades.filter(t => t[1].slice(0, 10) >= startStr);
+    // Filter closed trades whose exit_date falls within [startStr, endStr]
+    const fTrades = s.trades.filter(t => {{
+      const exD = t[3].slice(0, 10);
+      return exD >= startStr && exD <= endStr;
+    }});
     let gp = 0, gl = 0, wins = 0, net = 0, swap = 0, pk = 0, mdd = 0;
     const dPnl = {{}}, dCnt = {{}};
     const enriched = fTrades.map(t => {{
@@ -945,7 +954,7 @@ function computeFromStart(startStr) {{
     }});
     const pf = gl > 0 ? gp / gl : (gp > 0 ? 999 : 0);
     const wr = fTrades.length > 0 ? 100 * wins / fTrades.length : 0;
-    const latestD = dates[dates.length - 1] || "";
+    const latestD = dates[dates.length - 1] || endStr;
     return {{
       name: s.name, trades_count: fTrades.length, win_rate: wr, pf, net_pnl: net, swap,
       mdd, ret_dd: mdd > 0 ? net / mdd : 0, latest_date: latestD,
@@ -958,13 +967,13 @@ function computeFromStart(startStr) {{
   return {{ dates, computed }};
 }}
 
-function renderAll(startStr) {{
-  const {{ dates, computed }} = computeFromStart(startStr);
+function renderAll(startStr, endStr, presetKey = "") {{
+  if (startStr > endStr) {{ endStr = startStr; endInput.value = endStr; }}
+  const {{ dates, computed }} = computeRange(startStr, endStr);
   currentComputed = computed;
 
-  // Highlight active preset button
   document.querySelectorAll(".preset-btn").forEach(btn => {{
-    btn.classList.toggle("active", btn.dataset.date === startStr);
+    btn.classList.toggle("active", presetKey !== "" && btn.dataset.preset === presetKey);
   }});
 
   // 1. Cards
@@ -976,8 +985,8 @@ function renderAll(startStr) {{
       <div class="card" style="border-top:3px solid ${{col}}">
         <h2><span>${{LABELS[s.name]}}</span><span style="font-size:12px;color:${{col}}">PF ${{s.pf.toFixed(2)}}</span></h2>
         <div class="kpi-grid">
-          <div class="kpi"><div class="lbl">最新交易日 (${{s.latest_date}})</div><div class="val ${{cls(s.today_pnl)}}">${{fmt(s.today_pnl)}} <span style="font-size:12px;color:var(--muted)">(${{s.today_trades}}筆)</span></div></div>
-          <div class="kpi"><div class="lbl">區間累積淨利 (${{startStr}}~)</div><div class="val ${{cls(s.net_pnl)}}">${{fmt(s.net_pnl)}}</div></div>
+          <div class="kpi"><div class="lbl">期末單日 (${{s.latest_date}})</div><div class="val ${{cls(s.today_pnl)}}">${{fmt(s.today_pnl)}} <span style="font-size:12px;color:var(--muted)">(${{s.today_trades}}筆)</span></div></div>
+          <div class="kpi"><div class="lbl">區間淨利 (${{startStr}}~${{endStr}})</div><div class="val ${{cls(s.net_pnl)}}">${{fmt(s.net_pnl)}}</div></div>
           <div class="kpi"><div class="lbl">勝率 / 總筆數</div><div class="val">${{s.win_rate.toFixed(1)}}% <span style="font-size:12px;color:var(--muted)">/ ${{s.trades_count}}</span></div></div>
           <div class="kpi"><div class="lbl">區間最大回撤</div><div class="val neg">-$${{s.mdd.toFixed(2)}} <span style="font-size:12px;color:var(--muted)">(${{s.ret_dd.toFixed(1)}}x)</span></div></div>
           <div class="kpi"><div class="lbl">區間累積隔夜息</div><div class="val ${{cls(s.swap)}}">${{fmt(s.swap)}}</div></div>
@@ -1054,22 +1063,44 @@ D.strategies.forEach((s, i) => {{
 }});
 
 startInput.addEventListener("change", () => {{
-  if (startInput.value) renderAll(startInput.value);
+  if (startInput.value && endInput.value) renderAll(startInput.value, endInput.value);
 }});
-document.querySelectorAll(".preset-btn").forEach(btn => {{
-  btn.addEventListener("click", () => {{
-    let target = btn.dataset.date;
-    if (btn.dataset.days) {{
-      const dt = new Date(latestDateStr + "T00:00:00");
-      dt.setDate(dt.getDate() - Number(btn.dataset.days) + 1);
-      target = dt.toISOString().slice(0, 10);
-    }}
-    startInput.value = target;
-    renderAll(target);
-  }});
+endInput.addEventListener("change", () => {{
+  if (startInput.value && endInput.value) {{
+    if (endInput.value < startInput.value) startInput.value = endInput.value;
+    renderAll(startInput.value, endInput.value);
+  }}
 }});
 
-renderAll(D.default_start);
+function applyPreset(key) {{
+  let s = D.min_date, e = latestDateStr;
+  if (key === "today") {{
+    s = latestDateStr; e = latestDateStr;
+  }} else if (key === "week") {{
+    const dt = new Date(latestDateStr + "T00:00:00");
+    const day = dt.getDay(); // 0=Sun..6=Sat
+    const diff = (day === 0 ? 6 : day - 1); // Monday of current week
+    dt.setDate(dt.getDate() - diff);
+    s = dt.toISOString().slice(0, 10);
+  }} else if (key === "month") {{
+    s = latestDateStr.slice(0, 7) + "-01";
+  }} else if (key === "h2") {{
+    s = "2026-07-01";
+  }} else if (key === "y2026") {{
+    s = "2026-01-01";
+  }} else if (key === "all") {{
+    s = D.min_date;
+  }}
+  startInput.value = s;
+  endInput.value = e;
+  renderAll(s, e, key);
+}}
+
+document.querySelectorAll(".preset-btn").forEach(btn => {{
+  btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
+}});
+
+applyPreset("month");
 </script>
 </body>
 </html>"""
