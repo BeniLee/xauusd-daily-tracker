@@ -36,14 +36,15 @@ CACHE_CSV = os.path.join(DATA_DIR, "xauusd_m1_cache.csv.gz")
 SLIP = 0.10          # 10 pts ($0.10) adverse slippage
 SWAP_LONG = -0.57    # -57 pts per 0.01 lot
 SWAP_SHORT = 0.30    # +30 pts per 0.01 lot
-DEFAULT_TRACK_START = "2026-12-01"
+DEFAULT_TRACK_START = "2025-06-30"
+DEFAULT_UI_START = "2026-12-01"
 
 
 def get_spread(hh: int) -> float:
     return 1.50 if (5 <= hh < 7) else 0.60
 
 
-def fetch_dukascopy_incremental(days_back: int = 260) -> pd.DataFrame:
+def fetch_dukascopy_incremental(days_back: int = 600) -> pd.DataFrame:
     """Incrementally update data/xauusd_m1_cache.csv.gz using dukascopy-python."""
     from dukascopy_python import fetch_candles, TimeUnit, OfferSide, to_dataframe
 
@@ -89,9 +90,8 @@ def fetch_dukascopy_incremental(days_back: int = 260) -> pd.DataFrame:
         raise RuntimeError("No M1 data fetched from Dukascopy and no cache found.")
 
     df = df.drop_duplicates(subset=["datetime"]).sort_values("datetime").reset_index(drop=True)
-    # Keep rolling 320 days (~220k M1 bars, enough for >1,200 H4 bars)
-    cutoff_str = (datetime.now(TAIPEI_TZ) - timedelta(days=320)).strftime("%Y-%m-%d")
-    df = df[df["datetime"] >= cutoff_str].reset_index(drop=True)
+    # Keep full history from 2025-06-30 onwards
+    df = df[df["datetime"] >= "2025-06-30"].reset_index(drop=True)
     df.to_csv(CACHE_CSV, index=False, compression="gzip")
     print(f"[Cache] Saved {len(df)} M1 bars to {CACHE_CSV}")
     return df
@@ -768,40 +768,37 @@ def write_outputs(results: list, latest_ts: str, latest_price: float):
         rows.append(row)
     pd.DataFrame(rows).to_csv(os.path.join(DATA_DIR, "daily_summary.csv"), index=False, encoding="utf-8-sig")
 
-    # 3. Build interactive HTML dashboard (docs/index.html)
+    # 3. Build interactive HTML dashboard (docs/index.html) with full compact trades for dynamic start-date filtering
     payload = {
         "updated_at": datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M:%S+08:00"),
         "latest_bar": latest_ts,
         "latest_price": round(latest_price, 2),
+        "min_date": "2025-06-30",
+        "default_start": DEFAULT_UI_START,
         "dates": all_dates,
         "strategies": [
             {
                 "name": r["name"],
-                "trades_count": r["trades_count"],
-                "win_rate": r["win_rate"],
-                "pf": r["pf"],
-                "net_pnl": r["net_pnl"],
-                "swap": r["swap"],
-                "mtm_mdd": r["mtm_mdd"],
-                "ret_dd": r["ret_dd"],
-                "latest_date": r["latest_date"],
-                "today_pnl": r["today_pnl"],
-                "today_trades": r["today_trades"],
                 "open_count": r["open_count"],
                 "unrealized_pnl": r["unrealized_pnl"],
-                "open_positions": r["open_positions"],
-                "eq_series": [r["daily_eq"].get(d, None) for d in all_dates],
-                "dd_series": [r["daily_dd"].get(d, None) for d in all_dates],
-                "daily_pnl": [r["daily_pnl"].get(d, 0.0) for d in all_dates],
-                "daily_cnt": [r["daily_cnt"].get(d, 0) for d in all_dates],
-                "recent_trades": r["trades"][-60:][::-1],
+                "first_trade_date": r["trades"][0]["entry_time"][:10] if r["trades"] else "",
+                # Compact trade array: [side(B/S), entry_time, entry_p, exit_time, exit_p, hold_min, reason, swap, net_pnl]
+                "trades": [
+                    [
+                        "B" if t["side"] == "Buy" else "S",
+                        t["entry_time"], t["entry_price"],
+                        t["exit_time"], t["exit_price"],
+                        t["hold_min"], t["reason"], t["swap"], t["net_pnl"],
+                    ]
+                    for t in r["trades"]
+                ],
             }
             for r in results
         ],
     }
 
     with open(os.path.join(DATA_DIR, "dashboard_data.json"), "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False)
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
 
     html = build_dashboard_html(payload)
     with open(os.path.join(DOCS_DIR, "index.html"), "w", encoding="utf-8") as f:
@@ -810,7 +807,7 @@ def write_outputs(results: list, latest_ts: str, latest_price: float):
 
 
 def build_dashboard_html(payload: dict) -> str:
-    data_json = json.dumps(payload, ensure_ascii=False)
+    data_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return f"""<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
@@ -823,10 +820,16 @@ def build_dashboard_html(payload: dict) -> str:
   * {{ box-sizing:border-box; }}
   body {{ margin:0; padding:24px; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Microsoft JhengHei",sans-serif; }}
   .wrap {{ max-width:1320px; margin:0 auto; }}
-  header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-end; gap:12px; margin-bottom:20px; border-bottom:1px solid var(--border); padding-bottom:14px; }}
+  header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-end; gap:12px; margin-bottom:16px; border-bottom:1px solid var(--border); padding-bottom:14px; }}
   h1 {{ margin:0; font-size:24px; color:#f8fafc; }}
   .meta {{ font-size:13px; color:var(--muted); }}
   .badge {{ display:inline-block; padding:3px 8px; border-radius:6px; font-size:12px; font-weight:600; background:#1e293b; color:var(--amber); margin-left:6px; }}
+  .controls {{ display:flex; flex-wrap:wrap; align-items:center; gap:10px; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px 16px; margin-bottom:20px; }}
+  .controls label {{ font-size:13px; font-weight:600; color:#f8fafc; }}
+  .controls input[type="date"] {{ background:#0f172a; color:#f8fafc; border:1px solid #334155; border-radius:8px; padding:6px 10px; font-size:13px; color-scheme:dark; }}
+  .preset-btn {{ background:#0f172a; color:var(--muted); border:1px solid var(--border); padding:6px 12px; border-radius:8px; cursor:pointer; font-size:12px; font-weight:600; transition:0.15s; }}
+  .preset-btn:hover, .preset-btn.active {{ background:#1e293b; color:#f8fafc; border-color:var(--blue); }}
+  .note-inline {{ font-size:12px; color:var(--muted); margin-left:auto; }}
   .grid3 {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; margin-bottom:20px; }}
   .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; }}
   .card h2 {{ margin:0 0 12px; font-size:17px; display:flex; justify-content:space-between; align-items:center; }}
@@ -853,7 +856,7 @@ def build_dashboard_html(payload: dict) -> str:
   <header>
     <div>
       <h1>XAUUSD 三策略每日嚴格追蹤儀表板</h1>
-      <div class="meta">追蹤起算日：<strong>2026-12-01 起</strong>（指標維持 800 根歷史預熱）｜嚴格基準：點差 60/150 點 / 滑點 10 點 / 隔夜息買 -57 賣 +30（週三 3 倍）｜每筆 0.01 手</div>
+      <div class="meta">嚴格實盤基準：常態點差 60 點 / 換日 150 點 / 滑點 10 點 / 隔夜息買 -57 賣 +30（週三 3 倍）｜每筆 0.01 手</div>
     </div>
     <div class="meta">
       最新 K 線：<strong id="latestBar"></strong> ｜ 黃金現價：<strong id="latestPrice"></strong>
@@ -861,25 +864,36 @@ def build_dashboard_html(payload: dict) -> str:
     </div>
   </header>
 
+  <div class="controls">
+    <label for="startDate">回測開始日期：</label>
+    <input type="date" id="startDate" min="2025-06-30" />
+    <button class="preset-btn" data-date="2025-06-30">全部 (2025-06-30)</button>
+    <button class="preset-btn" data-date="2026-01-01">2026 全年</button>
+    <button class="preset-btn" data-date="2026-07-01">2026 下半年 (盲測段)</button>
+    <button class="preset-btn" data-date="2026-12-01">2026-12-01 起</button>
+    <button class="preset-btn" data-days="7">近 7 天</button>
+    <span class="note-inline">註：五力全開需 801 根預熱（H1 自 2025-08 起、H4 自 2026-01 起有交易）</span>
+  </div>
+
   <div class="grid3" id="cards"></div>
 
   <div class="chart-box">
-    <h3>累積淨利曲線對比（Equity Curve, USD）</h3>
+    <h3>累積淨利曲線對比（自所選開始日歸零起算, USD）</h3>
     <canvas id="eqChart"></canvas>
   </div>
 
   <div class="chart-box">
-    <h3>每日真實浮動回撤對比（MTM Drawdown, USD）</h3>
+    <h3>區間資金回撤對比（Drawdown, USD）</h3>
     <canvas id="ddChart"></canvas>
   </div>
 
   <div class="card" style="margin-bottom:20px;">
-    <h3 style="margin:0 0 12px;">最近 30 個交易日損益總表</h3>
+    <h3 style="margin:0 0 12px;">每日損益總表（最近 60 個交易日）</h3>
     <div class="tbl-wrap"><table id="dailyTbl"></table></div>
   </div>
 
   <div class="card">
-    <h3 style="margin:0 0 12px;">最新逐筆成交紀錄（各策略近 60 筆）</h3>
+    <h3 style="margin:0 0 12px;">區間內最新逐筆成交紀錄（各策略近 100 筆）</h3>
     <div class="tabs" id="tradeTabs"></div>
     <div class="tbl-wrap"><table id="tradeTbl"></table></div>
   </div>
@@ -896,72 +910,141 @@ document.getElementById("latestBar").textContent = D.latest_bar + " (+08:00)";
 document.getElementById("latestPrice").textContent = "$" + D.latest_price.toFixed(2);
 document.getElementById("updatedAt").textContent = "更新於 " + D.updated_at.slice(0, 16);
 
-// 1. KPI Cards
-const cardsEl = document.getElementById("cards");
-D.strategies.forEach(s => {{
-  const col = COLORS[s.name];
-  cardsEl.innerHTML += `
-    <div class="card" style="border-top:3px solid ${{col}}">
-      <h2><span>${{LABELS[s.name]}}</span><span style="font-size:12px;color:${{col}}">PF ${{s.pf.toFixed(2)}}</span></h2>
-      <div class="kpi-grid">
-        <div class="kpi"><div class="lbl">最新交易日 (${{s.latest_date}})</div><div class="val ${{cls(s.today_pnl)}}">${{fmt(s.today_pnl)}} <span style="font-size:12px;color:var(--muted)">(${{s.today_trades}}筆)</span></div></div>
-        <div class="kpi"><div class="lbl">累積已實現淨利</div><div class="val ${{cls(s.net_pnl)}}">${{fmt(s.net_pnl)}}</div></div>
-        <div class="kpi"><div class="lbl">勝率 / 總筆數</div><div class="val">${{s.win_rate.toFixed(1)}}% <span style="font-size:12px;color:var(--muted)">/ ${{s.trades_count}}</span></div></div>
-        <div class="kpi"><div class="lbl">真實浮動 MaxDD</div><div class="val neg">-$${{s.mtm_mdd.toFixed(2)}} <span style="font-size:12px;color:var(--muted)">(${{s.ret_dd.toFixed(1)}}x)</span></div></div>
-        <div class="kpi"><div class="lbl">累積隔夜利息</div><div class="val ${{cls(s.swap)}}">${{fmt(s.swap)}}</div></div>
-        <div class="kpi"><div class="lbl">目前未平倉 (${{s.open_count}}筆)</div><div class="val ${{cls(s.unrealized_pnl)}}">${{fmt(s.unrealized_pnl)}}</div></div>
-      </div>
-    </div>`;
-}});
+const startInput = document.getElementById("startDate");
+const latestDateStr = D.dates[D.dates.length - 1] || D.latest_bar.slice(0, 10);
+startInput.max = latestDateStr;
+startInput.value = D.default_start;
 
-// 2. Charts
-const makeChart = (id, key) => new Chart(document.getElementById(id), {{
-  type: "line",
-  data: {{
-    labels: D.dates,
-    datasets: D.strategies.map(s => ({{
-      label: LABELS[s.name], data: s[key], borderColor: COLORS[s.name],
-      backgroundColor: COLORS[s.name] + "22", borderWidth: 2, pointRadius: 0, tension: 0.1, spanGaps: true
-    }}))
-  }},
-  options: {{
-    responsive: true, interaction: {{ mode: "index", intersect: false }},
-    plugins: {{ legend: {{ labels: {{ color: "#e2e8f0" }} }} }},
-    scales: {{
-      x: {{ ticks: {{ color: "#94a3b8", maxTicksLimit: 12 }}, grid: {{ color: "#1e293b" }} }},
-      y: {{ ticks: {{ color: "#94a3b8", callback: v => "$" + v.toLocaleString() }}, grid: {{ color: "#1e293b" }} }}
-    }}
-  }}
-}});
-makeChart("eqChart", "eq_series");
-makeChart("ddChart", "dd_series");
+let eqChart = null, ddChart = null, activeTab = 0, currentComputed = [];
 
-// 3. Daily Table (last 30 days)
-const dTbl = document.getElementById("dailyTbl");
-let dHtml = "<thead><tr><th>日期</th>" + D.strategies.map(s => `<th>${{s.name}} 筆數</th><th>${{s.name}} 當日損益</th>`).join("") + "</tr></thead><tbody>";
-const nD = D.dates.length;
-for (let i = nD - 1; i >= Math.max(0, nD - 30); i--) {{
-  dHtml += `<tr><td>${{D.dates[i]}}</td>`;
-  D.strategies.forEach(s => {{
-    const p = s.daily_pnl[i], c = s.daily_cnt[i];
-    dHtml += `<td>${{c}}</td><td class="${{p===0?'':cls(p)}}">${{p===0?'$0.00':fmt(p)}}</td>`;
+function computeFromStart(startStr) {{
+  const dates = D.dates.filter(d => d >= startStr);
+  const computed = D.strategies.map(s => {{
+    // Filter trades whose entry_time >= startStr
+    const fTrades = s.trades.filter(t => t[1].slice(0, 10) >= startStr);
+    let gp = 0, gl = 0, wins = 0, net = 0, swap = 0, pk = 0, mdd = 0;
+    const dPnl = {{}}, dCnt = {{}};
+    const enriched = fTrades.map(t => {{
+      const np = t[8], sw = t[7];
+      net += np; swap += sw;
+      if (np > 0) {{ wins++; gp += np; }} else gl += -np;
+      if (net > pk) pk = net;
+      if (pk - net > mdd) mdd = pk - net;
+      const exD = t[3].slice(0, 10);
+      dPnl[exD] = (dPnl[exD] || 0) + np;
+      dCnt[exD] = (dCnt[exD] || 0) + 1;
+      return {{ side: t[0]==='B'?'Buy':'Sell', entry_time: t[1], entry_price: t[2], exit_time: t[3], exit_price: t[4], hold_min: t[5], reason: t[6], swap: sw, net_pnl: np, cum_net: net }};
+    }});
+    let curEq = 0, curPk = 0;
+    const eqS = [], ddS = [];
+    dates.forEach(d => {{
+      curEq += (dPnl[d] || 0);
+      if (curEq > curPk) curPk = curEq;
+      eqS.push(Number(curEq.toFixed(2)));
+      ddS.push(Number((-(curPk - curEq)).toFixed(2)));
+    }});
+    const pf = gl > 0 ? gp / gl : (gp > 0 ? 999 : 0);
+    const wr = fTrades.length > 0 ? 100 * wins / fTrades.length : 0;
+    const latestD = dates[dates.length - 1] || "";
+    return {{
+      name: s.name, trades_count: fTrades.length, win_rate: wr, pf, net_pnl: net, swap,
+      mdd, ret_dd: mdd > 0 ? net / mdd : 0, latest_date: latestD,
+      today_pnl: dPnl[latestD] || 0, today_trades: dCnt[latestD] || 0,
+      open_count: s.open_count, unrealized_pnl: s.unrealized_pnl,
+      eq_series: eqS, dd_series: ddS, dPnl, dCnt,
+      recent_trades: enriched.slice(-100).reverse(),
+    }};
   }});
-  dHtml += "</tr>";
+  return {{ dates, computed }};
 }}
-dTbl.innerHTML = dHtml + "</tbody>";
 
-// 4. Recent Trades Tabs
+function renderAll(startStr) {{
+  const {{ dates, computed }} = computeFromStart(startStr);
+  currentComputed = computed;
+
+  // Highlight active preset button
+  document.querySelectorAll(".preset-btn").forEach(btn => {{
+    btn.classList.toggle("active", btn.dataset.date === startStr);
+  }});
+
+  // 1. Cards
+  const cardsEl = document.getElementById("cards");
+  cardsEl.innerHTML = "";
+  computed.forEach(s => {{
+    const col = COLORS[s.name];
+    cardsEl.innerHTML += `
+      <div class="card" style="border-top:3px solid ${{col}}">
+        <h2><span>${{LABELS[s.name]}}</span><span style="font-size:12px;color:${{col}}">PF ${{s.pf.toFixed(2)}}</span></h2>
+        <div class="kpi-grid">
+          <div class="kpi"><div class="lbl">最新交易日 (${{s.latest_date}})</div><div class="val ${{cls(s.today_pnl)}}">${{fmt(s.today_pnl)}} <span style="font-size:12px;color:var(--muted)">(${{s.today_trades}}筆)</span></div></div>
+          <div class="kpi"><div class="lbl">區間累積淨利 (${{startStr}}~)</div><div class="val ${{cls(s.net_pnl)}}">${{fmt(s.net_pnl)}}</div></div>
+          <div class="kpi"><div class="lbl">勝率 / 總筆數</div><div class="val">${{s.win_rate.toFixed(1)}}% <span style="font-size:12px;color:var(--muted)">/ ${{s.trades_count}}</span></div></div>
+          <div class="kpi"><div class="lbl">區間最大回撤</div><div class="val neg">-$${{s.mdd.toFixed(2)}} <span style="font-size:12px;color:var(--muted)">(${{s.ret_dd.toFixed(1)}}x)</span></div></div>
+          <div class="kpi"><div class="lbl">區間累積隔夜息</div><div class="val ${{cls(s.swap)}}">${{fmt(s.swap)}}</div></div>
+          <div class="kpi"><div class="lbl">目前未平倉 (${{s.open_count}}筆)</div><div class="val ${{cls(s.unrealized_pnl)}}">${{fmt(s.unrealized_pnl)}}</div></div>
+        </div>
+      </div>`;
+  }});
+
+  // 2. Charts
+  if (eqChart) eqChart.destroy();
+  if (ddChart) ddChart.destroy();
+  const buildChart = (id, key) => new Chart(document.getElementById(id), {{
+    type: "line",
+    data: {{
+      labels: dates,
+      datasets: computed.map(s => ({{
+        label: LABELS[s.name], data: s[key], borderColor: COLORS[s.name],
+        backgroundColor: COLORS[s.name] + "22", borderWidth: 2, pointRadius: 0, tension: 0.1, spanGaps: true
+      }}))
+    }},
+    options: {{
+      responsive: true, animation: false, interaction: {{ mode: "index", intersect: false }},
+      plugins: {{ legend: {{ labels: {{ color: "#e2e8f0" }} }} }},
+      scales: {{
+        x: {{ ticks: {{ color: "#94a3b8", maxTicksLimit: 12 }}, grid: {{ color: "#1e293b" }} }},
+        y: {{ ticks: {{ color: "#94a3b8", callback: v => "$" + v.toLocaleString() }}, grid: {{ color: "#1e293b" }} }}
+      }}
+    }}
+  }});
+  eqChart = buildChart("eqChart", "eq_series");
+  ddChart = buildChart("ddChart", "dd_series");
+
+  // 3. Daily Table
+  const dTbl = document.getElementById("dailyTbl");
+  let dHtml = "<thead><tr><th>日期</th>" + computed.map(s => `<th>${{s.name}} 筆數</th><th>${{s.name}} 當日損益</th>`).join("") + "</tr></thead><tbody>";
+  for (let i = dates.length - 1; i >= Math.max(0, dates.length - 60); i--) {{
+    const d = dates[i];
+    dHtml += `<tr><td>${{d}}</td>`;
+    computed.forEach(s => {{
+      const p = s.dPnl[d] || 0, c = s.dCnt[d] || 0;
+      dHtml += `<td>${{c}}</td><td class="${{p===0?'':cls(p)}}">${{p===0?'$0.00':fmt(p)}}</td>`;
+    }});
+    dHtml += "</tr>";
+  }}
+  dTbl.innerHTML = dHtml + "</tbody>";
+
+  // 4. Trades Table
+  renderTrades(activeTab);
+}}
+
 const tabsEl = document.getElementById("tradeTabs");
 const tTbl = document.getElementById("tradeTbl");
 function renderTrades(idx) {{
+  activeTab = idx;
   document.querySelectorAll(".tab").forEach((el, i) => el.classList.toggle("active", i === idx));
-  const list = D.strategies[idx].recent_trades;
-  let h = "<thead><tr><th>方向</th><th>開倉時間</th><th>開倉價</th><th>平倉時間</th><th>平倉價</th><th>持倉(分)</th><th>出場原因</th><th>隔夜息</th><th>淨損益</th><th>累積淨利</th></tr></thead><tbody>";
-  list.forEach(t => {{
-    h += `<tr><td class="${{t.side==='Buy'?'pos':'neg'}}">${{t.side}}</td><td>${{t.entry_time}}</td><td>${{t.entry_price.toFixed(2)}}</td><td>${{t.exit_time}}</td><td>${{t.exit_price.toFixed(2)}}</td><td>${{t.hold_min}}</td><td style="text-align:left">${{t.reason}}</td><td class="${{cls(t.swap)}}">${{fmt(t.swap)}}</td><td class="${{cls(t.net_pnl)}}"><b>${{fmt(t.net_pnl)}}</b></td><td>${{fmt(t.cum_net)}}</td></tr>`;
-  }});
+  const list = (currentComputed[idx] && currentComputed[idx].recent_trades) || [];
+  let h = "<thead><tr><th>方向</th><th>開倉時間</th><th>開倉價</th><th>平倉時間</th><th>平倉價</th><th>持倉(分)</th><th>出場原因</th><th>隔夜息</th><th>淨損益</th><th>區間累積</th></tr></thead><tbody>";
+  if (list.length === 0) {{
+    h += `<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:20px;">此區間內尚無已平倉交易</td></tr>`;
+  }} else {{
+    list.forEach(t => {{
+      h += `<tr><td class="${{t.side==='Buy'?'pos':'neg'}}">${{t.side}}</td><td>${{t.entry_time}}</td><td>${{t.entry_price.toFixed(2)}}</td><td>${{t.exit_time}}</td><td>${{t.exit_price.toFixed(2)}}</td><td>${{t.hold_min}}</td><td style="text-align:left">${{t.reason}}</td><td class="${{cls(t.swap)}}">${{fmt(t.swap)}}</td><td class="${{cls(t.net_pnl)}}"><b>${{fmt(t.net_pnl)}}</b></td><td>${{fmt(t.cum_net)}}</td></tr>`;
+    }});
+  }}
   tTbl.innerHTML = h + "</tbody>";
 }}
+
 D.strategies.forEach((s, i) => {{
   const btn = document.createElement("button");
   btn.className = "tab" + (i === 0 ? " active" : "");
@@ -969,7 +1052,24 @@ D.strategies.forEach((s, i) => {{
   btn.onclick = () => renderTrades(i);
   tabsEl.appendChild(btn);
 }});
-renderTrades(0);
+
+startInput.addEventListener("change", () => {{
+  if (startInput.value) renderAll(startInput.value);
+}});
+document.querySelectorAll(".preset-btn").forEach(btn => {{
+  btn.addEventListener("click", () => {{
+    let target = btn.dataset.date;
+    if (btn.dataset.days) {{
+      const dt = new Date(latestDateStr + "T00:00:00");
+      dt.setDate(dt.getDate() - Number(btn.dataset.days) + 1);
+      target = dt.toISOString().slice(0, 10);
+    }}
+    startInput.value = target;
+    renderAll(target);
+  }});
+}});
+
+renderAll(D.default_start);
 </script>
 </body>
 </html>"""
